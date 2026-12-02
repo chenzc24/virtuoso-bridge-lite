@@ -89,12 +89,13 @@ def verify_instance_properties(expected, actual):
     planned = expected.get(PLANNED_PROPERTIES)
     if not planned:
         return []
-    stored = actual.get("param_evidence", {}).get("stored", {})
-    expected_values = {**planned.get("cdf", {})}
+    evidence = actual.get("param_evidence", {})
+    stored, types = evidence.get("stored", {}), evidence.get("stored_types", {})
+    expected_values = {name: ("string", value) for name, value in planned.get("cdf", {}).items()}
     if "nlAction" in planned:
-        expected_values["nlAction"] = planned["nlAction"]
+        expected_values["nlAction"] = ("string", planned["nlAction"])
     if "lvsIgnore" in planned:
-        expected_values["lvsIgnore"] = True if planned["lvsIgnore"] else None
+        expected_values["lvsIgnore"] = ("boolean", "TRUE" if planned["lvsIgnore"] else "FALSE")
     return [f"{expected['reference']}.{name} stored OA property differs"
-            for name, value in expected_values.items()
-            if name not in stored or type(stored[name]) is not type(value) or stored[name] != value]
+            for name, (kind, value) in expected_values.items()
+            if types.get(name) != kind or name not in stored or stored[name] != value]

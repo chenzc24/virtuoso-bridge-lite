@@ -15,9 +15,11 @@ from virtuoso_bridge.virtuoso.schematic.instance_properties import (
     verify_instance_properties,
 )
 from virtuoso_bridge.virtuoso.schematic.manifest import (
+    _bind_instance_term,
     _mapped_parameters,
     _read_master_offsets,
     _set_instance_properties,
+    _wire_on_net,
     load_process_map,
     load_schematic_manifest,
     plan_manifest_circuit,
@@ -109,9 +111,12 @@ def test_source_oa_properties_apply_after_callbacks_and_verify_stored_values():
     assert skill.index("cdfUpdateInstParam(rbInst)") < skill.index('dbReplaceProp(rbInst "c" "string" "testValue * 2")')
     assert 'dbReplaceProp(rbInst "nlAction" "string" "ignore")' in skill
     assert 'dbReplaceProp(rbInst "lvsIgnore" "boolean" t)' in skill
-    data = {"param_evidence": {"stored": {"c": "testValue * 2", "nlAction": "ignore", "lvsIgnore": True}}}
+    data = {"param_evidence": {
+        "stored": {"c": "testValue * 2", "nlAction": "ignore", "lvsIgnore": "TRUE"},
+        "stored_types": {"c": "string", "nlAction": "string", "lvsIgnore": "boolean"},
+    }}
     assert verify_instance_properties(instance, data) == []
-    data["param_evidence"]["stored"]["lvsIgnore"] = "TRUE"
+    data["param_evidence"]["stored_types"]["lvsIgnore"] = "string"
     del data["param_evidence"]["stored"]["nlAction"]
     assert verify_instance_properties(instance, data) == [
         "X2.nlAction stored OA property differs", "X2.lvsIgnore stored OA property differs",
@@ -138,6 +143,14 @@ def test_stored_cdf_rejects_individual_array_policy_and_reserved_storage_names()
     rows[identity]["cdf"]["vbSourceId"] = "other-occurrence"
     with pytest.raises(ValueError, match="stored CDF strings"):
         load_process_map(mapping)
+
+
+def test_native_wires_and_pins_reuse_the_created_oa_net():
+    wire = _wire_on_net((0, 0), (1, 0), "v,v", label=True, bus=True, native=True)
+    pin = _bind_instance_term("X<0:1>", "B", "v,v", native=True)
+    assert 'rbNet = vbNativeNets["v,v"]' in wire
+    assert 'rbNet = vbNativeNets["v,v"]' in pin
+    assert 'rbNet = car(setof(x cv~>nets x~>name == "v"))' in _bind_instance_term("X", "B", "v")
 
 
 def _install_basic(session, library, path, *, create=False):

@@ -182,7 +182,8 @@ _PARAM_EVIDENCE_EXPR = r'''
           list(
             mapcar(lambda((p) list(p~>name p~>value)) inst~>prop)
             if(cdf t nil)
-            when(cdf mapcar(lambda((p) list(p~>name p~>value)) cdf~>parameters)))))
+            when(cdf mapcar(lambda((p) list(p~>name p~>value)) cdf~>parameters))
+            {stored_types})))
 '''
 
 
@@ -197,6 +198,7 @@ def read_schematic(
     *,
     include_positions: bool = False,
     include_param_evidence: bool = False,
+    include_stored_property_types: bool = False,
     param_filters: str | Path | None = _DEFAULT_FILTERS_PATH,
     timeout: int = _DEFAULT_TIMEOUT_S,
 ) -> dict:
@@ -214,6 +216,8 @@ def read_schematic(
             values read from its instance CDF, or None if no CDF was available.
             Includes empty, nil and long values omitted from ``params``. Values
             are decoded SKILL data, not evaluated or final netlist parameters.
+        include_stored_property_types: include an additional stored_types table
+            with OA property types in parameter evidence.
         param_filters: path to a YAML filter config. Default uses the built-in
             cdf_param_filters.yaml. None disables name filtering; compact
             ``params`` still omits nil, empty and >120-character printed values.
@@ -237,7 +241,11 @@ def read_schematic(
     )
     # Notes are always included
     skill = skill.replace("{notes_section}", _NOTES_SECTION_EXPR)
-    skill = skill.replace("{param_evidence}", _PARAM_EVIDENCE_EXPR if include_param_evidence else "")
+    if include_stored_property_types and not include_param_evidence:
+        raise ValueError("stored property types require parameter evidence")
+    typed = "mapcar(lambda((p) list(p~>name p~>valueType)) inst~>prop)" if include_stored_property_types else ""
+    parameter_evidence = _PARAM_EVIDENCE_EXPR.replace("{stored_types}", typed) if include_param_evidence else ""
+    skill = skill.replace("{param_evidence}", parameter_evidence)
     skill = _build_cellview_read_skill(skill, lib, cell)
 
     r = client.execute_skill(skill, timeout=timeout)
@@ -318,7 +326,7 @@ def _parse_param_evidence(raw: str) -> dict[str, Any]:
     if not is_single_complete_skill_list(raw):
         raise _invalid_payload("incomplete parameter evidence")
     values = parse_sexpr(raw)
-    if len(values) != 3 or (values[1] is not True and values[1] is not None):
+    if len(values) not in (3, 4) or (values[1] is not True and values[1] is not None):
         raise _invalid_payload("invalid parameter evidence fields")
 
     def properties(rows: Any) -> dict[str, Any]:
@@ -341,7 +349,13 @@ def _parse_param_evidence(raw: str) -> dict[str, Any]:
         cdf = None
     else:
         cdf = properties(values[2])
-    return {"stored": stored, "cdf": cdf}
+    evidence = {"stored": stored, "cdf": cdf}
+    if len(values) == 4:
+        stored_types = properties(values[3])
+        if stored.keys() != stored_types.keys():
+            raise _invalid_payload("stored parameter types do not match property names")
+        evidence["stored_types"] = stored_types
+    return evidence
 
 
 def _parse_schematic(

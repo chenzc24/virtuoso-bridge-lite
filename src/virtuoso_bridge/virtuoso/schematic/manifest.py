@@ -703,7 +703,9 @@ def _q(value: str) -> str:
     return f'"{escape_skill_string(value)}"'
 
 
-def _find_net_expr(net_name: str) -> str:
+def _find_net_expr(net_name: str, *, native: bool = False) -> str:
+    if native:
+        return f'vbNativeNets[{_q(net_name)}]'
     return f'car(setof(x cv~>nets x~>name == {_q(net_name)}))'
 
 
@@ -757,15 +759,15 @@ def _create_pin(
     )
 
 
-def _bind_instance_term(instance: str, term: str, net: str) -> str:
+def _bind_instance_term(instance: str, term: str, net: str, *, native: bool = False) -> str:
     return (
         "let((rbInst rbTerm rbNet rbExisting) "
         f'rbInst = car(setof(x cv~>instances x~>name == {_q(instance)})) '
         'unless(rbInst error("instance not found")) '
         f'rbTerm = car(setof(x rbInst~>master~>terminals x~>name == {_q(term)})) '
         'unless(rbTerm error("terminal not found")) '
-        f"rbNet = {_find_net_expr(net)} "
-        'unless(rbNet error("net not found")) '
+        f"rbNet = {_find_net_expr(net, native=native)} "
+        f'unless(rbNet error({_q(f"Net {net} not found at {instance}.{term}")})) '
         "rbExisting = car(setof(x rbInst~>instTerms x~>term == rbTerm)) "
         "unless(rbExisting dbCreateInstTerm(rbNet rbInst rbTerm)))"
     )
@@ -790,6 +792,7 @@ def _label_instance_term_at_center(instance: str, term: str, net: str) -> str:
 
 def _wire_on_net(
     start: PointLike, end: PointLike, net_name: str, *, label: bool, bus: bool = False,
+    native: bool = False,
 ) -> str:
     width = "0.0625" if bus else "0"
     label_command = ""
@@ -803,7 +806,7 @@ def _wire_on_net(
         )
     return (
         "let((rbNet rbWires rbWire) "
-        f"rbNet = {_find_net_expr(net_name)} "
+        f"rbNet = {_find_net_expr(net_name, native=native)} "
         'unless(rbNet error("wire net not found")) '
         f'rbWires = schCreateWire(cv "route" "full" {skill_point_list([start, end])} 0 0 {width} nil nil) '
         "foreach(rbFig rbWires dbAddFigToNet(rbFig rbNet)) "
@@ -1562,11 +1565,17 @@ def import_manifest_circuit(
     display_ids = {row["id"] for row in display_rails}
     staging_cell = f"__vb_stage_{uuid.uuid4().hex[:16]}"
 
+    native = prepared.get("nativeConnectivity") is True
     commands: list[str] = []
-    commands.extend(
-        f'unless({_create_net(str(name))} error("net creation failed: {escape_skill_string(str(name))}"))'
-        for name in prepared["nets"]
-    )
+    if native:
+        # OA normalizes repeated bundle members to replication syntax. Preserve the
+        # returned object for every declared spelling used elsewhere in the manifest.
+        commands.append("vbNativeNets=makeTable('vbNativeNets)")
+    for name in prepared["nets"]:
+        creation = _create_net(str(name))
+        if native:
+            creation = f"({_find_net_expr(str(name), native=True)} = {creation})"
+        commands.append(f'unless({creation} error("net creation failed: {escape_skill_string(str(name))}"))')
     for item in prepared["instances"]:
         reference = str(item["reference"])
         xy = _point_to_uu(layout["placements"][reference], grid)
@@ -1582,6 +1591,7 @@ def import_manifest_circuit(
                     reference,
                     str(node["pinName"]),
                     str(node["netName"]),
+                    native=native,
                 )
             )
 
@@ -1606,7 +1616,6 @@ def import_manifest_circuit(
         "annotationStubs",
     ):
         wires.extend(_wire_segments(layout[key], grid, orthogonal=True))
-    native = prepared.get("nativeConnectivity") is True
     directions = {port["name"]: port["direction"] for port in prepared["ports"]} if native else {}
     if native:
         _add_native_named_connections(
@@ -1620,7 +1629,7 @@ def import_manifest_circuit(
             )
     wire_labels = _wire_island_labels(wires, layout["ports"], grid, label_single_islands=native)
     commands.extend(
-        _wire_on_net(start, end, net, label=index in wire_labels, bus=native and "," in net)
+        _wire_on_net(start, end, net, label=index in wire_labels, bus=native and "," in net, native=native)
         for index, (net, start, end) in enumerate(wires)
     )
     for port in layout["ports"]:
@@ -1651,7 +1660,7 @@ def import_manifest_circuit(
     commands.append('unless(dbSave(cv) error("staged schematic save failed"))')
     operation_count = len(commands) + 2
     build_skill = (
-        "let((cv vbBuildResult) "
+        "let((cv vbBuildResult vbNativeNets) "
         f"{open_cell_view(library, staging_cell, view='schematic', mode='w')} "
         'unless(cv error("staged schematic open failed")) '
         "vbBuildResult = unwindProtect(progn("
@@ -1969,7 +1978,10 @@ def verify_manifest_circuit(
     from virtuoso_bridge.virtuoso.schematic.reader import read_schematic
 
     devices = _process_devices(process_map, str(result["process"]))
-    property_evidence = any(row.get(PLANNED_PROPERTIES) for row in prepared_source["instances"])
+    property_evidence = (
+        {"include_param_evidence": True, "include_stored_property_types": True}
+        if any(row.get(PLANNED_PROPERTIES) for row in prepared_source["instances"]) else {}
+    )
     data = read_schematic(
         client,
         str(result["library"]),
@@ -1977,7 +1989,7 @@ def verify_manifest_circuit(
         include_positions=True,
         param_filters=None,
         timeout=timeout,
-        **({"include_param_evidence": True} if property_evidence else {}),
+        **property_evidence,
     )
     by_name = {item["name"]: item for item in data["instances"]}
     errors: list[str] = []
