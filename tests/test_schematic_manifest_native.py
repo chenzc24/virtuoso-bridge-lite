@@ -19,6 +19,7 @@ from virtuoso_bridge.virtuoso.schematic.manifest import (
     _mapped_parameters,
     _read_master_offsets,
     _set_instance_properties,
+    _verify_mapped_parameters,
     _wire_on_net,
     load_process_map,
     load_schematic_manifest,
@@ -132,6 +133,31 @@ def test_stored_cdf_conflict_and_unknown_instance_fail_in_preflight():
     rows["no-such-occurrence"] = rows.pop(identity)
     with pytest.raises(ValueError, match="unknown instance IDs"):
         plan_manifest_circuit(source, load_process_map(mapping), "test")
+
+
+def test_explicit_driver_equal_to_master_default_is_stored_after_callbacks():
+    source, mapping, identity = _stored_properties_fixture()
+    process = mapping["processes"]["test"]
+    del process["sourceInstanceProperties"]
+    device = process["devices"]["tap_sink"]
+    device["parameterMap"] = {"m": "count", "nf": "segments"}
+    item = next(row for row in source["instances"] if row["id"] == identity)
+    item.update(sourceParameters={"m": "1"}, persistMappedParameters=True)
+    prepared, _ = plan_manifest_circuit(source, load_process_map(mapping), "test")
+    explicit = next(row for row in prepared["instances"] if row["id"] == identity)
+    command = _set_instance_properties(explicit, device)
+    assert command.index('evalstring(rbCallback)') < command.index('cdfUpdateInstParam(rbInst)')
+    assert command.index('cdfUpdateInstParam(rbInst)') < command.index('dbReplaceProp(rbInst "count" rbPropType rbVal)')
+    assert '(integerp(rbVal) "int")' in command
+    assert '"segments"' not in command
+    readback = {"params": {"count": "1", "segments": "4"}, "param_evidence": {"stored": {}}}
+    assert _verify_mapped_parameters(explicit, readback, device) == ["X2.count explicit OA property differs"]
+    readback["param_evidence"]["stored"]["count"] = "1"
+    assert _verify_mapped_parameters(explicit, readback, device) == []
+
+    explicit["sourceParameters"].clear()
+    assert 'cdfUpdateInstParam' not in _set_instance_properties(explicit, device)
+    assert _verify_mapped_parameters(explicit, readback, device) == []
 
 
 def test_stored_cdf_rejects_individual_array_policy_and_reserved_storage_names():

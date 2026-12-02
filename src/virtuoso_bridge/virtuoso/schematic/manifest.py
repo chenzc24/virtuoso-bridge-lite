@@ -166,6 +166,10 @@ def _validate_manifest_circuit(circuit: Mapping[str, Any]) -> None:
         device_class = _nonempty_string(
             item.get("deviceClass"), field=f"{where}.deviceClass"
         )
+        if "persistMappedParameters" in item and (
+            not native or type(item["persistMappedParameters"]) is not bool
+        ):
+            raise ValueError(f"{where}.persistMappedParameters requires a native manifest boolean")
         if device_class == "mos":
             _nonempty_string(item.get("kind"), field=f"{where}.kind")
         _validate_point(item.get("sourcePosition"), field=f"{where}.sourcePosition")
@@ -845,7 +849,7 @@ def _set_instance_properties(
     }
     body = [
         "let((rbInst rbICDF rbCCDF rbSaved cdfgData cdfgForm rbParam "
-        "rbVal rbIntVal rbFloatVal rbBoolVal "
+        "rbVal rbIntVal rbFloatVal rbBoolVal rbPropType "
         "rbCallback rbCallbackResult rbUpdateAttempt)",
         f'rbInst = car(setof(x cv~>instances x~>name == {_q(str(item["reference"]))}))',
         'unless(rbInst error("instance not found for parameters"))',
@@ -892,9 +896,21 @@ def _set_instance_properties(
                     f'unless(rbCallbackResult error("CDF callback failed: {escape_skill_string(name)}")))',
                 )
             )
+        body.append("cdfUpdateInstParam(rbInst)")
+        if item.get("persistMappedParameters"):
+            # CDF can omit values equal to master defaults. Keep each explicit
+            # driver with its type and value after the normal callback sequence.
+            for name in mapped:
+                quoted = _q(name)
+                body.extend((
+                    f"rbParam = get(rbCCDF {quoted}) rbVal = rbParam~>value",
+                    'rbPropType = cond((rbParam~>paramType == "boolean" && (rbVal == t || rbVal == nil) "boolean") '
+                    '(stringp(rbVal) "string") (integerp(rbVal) "int") (numberp(rbVal) "float"))',
+                    f'unless(rbPropType && dbReplaceProp(rbInst {quoted} rbPropType rbVal) '
+                    f'error("Explicit CDF write failed: {escape_skill_string(name)}"))',
+                ))
         body.extend(
             (
-                "cdfUpdateInstParam(rbInst)",
                 "t)",
                 "foreach(rbParam rbCCDF~>parameters "
                 "putpropq(rbParam arrayref(rbSaved rbParam~>name) value))) nil)",
@@ -1887,6 +1903,23 @@ def _parameter_values_match(expected: Any, actual: Any) -> bool:
     return str(expected) == str(actual)
 
 
+def _verify_mapped_parameters(expected, actual, device):
+    errors = []
+    reference = expected["reference"]
+    stored = actual.get("param_evidence", {}).get("stored", {})
+    for name, expected_value in _mapped_parameters(expected, device).items():
+        actual_value = actual.get("params", {}).get(name)
+        if actual_value is None:
+            errors.append(f"{reference}.{name} is missing")
+        elif not _parameter_values_match(expected_value, actual_value):
+            errors.append(f"{reference}.{name}={actual_value!r} != {expected_value!r}")
+        if expected.get("persistMappedParameters") and (
+            name not in stored or not _parameter_values_match(expected_value, stored[name])
+        ):
+            errors.append(f"{reference}.{name} explicit OA property differs")
+    return errors
+
+
 def _verify_display_rails(client: Any, result: Mapping[str, Any], *, timeout: int) -> list[str]:
     from virtuoso_bridge.virtuoso.schematic.reader import _build_cellview_read_skill
 
@@ -2065,16 +2098,7 @@ def verify_manifest_circuit(
                 errors.append(
                     f"{reference} orient {actual.get('orient')!r} != {expected_orient!r}"
                 )
-        for name, expected_value in _mapped_parameters(
-            expected, devices[_device_key(expected)]
-        ).items():
-            actual_value = actual.get("params", {}).get(name)
-            if actual_value is None:
-                parameter_errors.append(f"{reference}.{name} is missing")
-            elif not _parameter_values_match(expected_value, actual_value):
-                parameter_errors.append(
-                    f"{reference}.{name}={actual_value!r} != {expected_value!r}"
-                )
+        parameter_errors.extend(_verify_mapped_parameters(expected, actual, devices[_device_key(expected)]))
         parameter_errors.extend(verify_instance_properties(expected, actual))
         for node in expected["nodes"]:
             term = str(node["pinName"])
