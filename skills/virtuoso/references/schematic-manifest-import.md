@@ -123,6 +123,18 @@ Never guess a PDK cell name, terminal, offset, or CDF parameter.  Inspect the
 live symbol/CDF and keep the resulting map private when the PDK license forbids
 redistribution.
 
+For an OA round trip, a native process may include a
+`sourceInstanceProperties` table keyed by the circuit's
+`sourceDocumentId` and then each scalar instance's stable `id`.
+Use `cdf` for explicitly stored OA CDF string values,
+`nlAction: "ignore"` for netlisting exclusion, or `lvsIgnore` for a stored
+boolean. The Bridge runs the ordinary CDF callbacks first, restores these
+properties before `schCheck`, and verifies the stored values in staging and
+after installation. If a stored CDF value also appears in the input parameter
+mapping, both must agree. A matching outer pair of SPICE expression braces
+may be removed when projecting to OA's CDF. Evidence for an individual member
+of a native array is refused before creation.
+
 ## Deterministic behavior
 
 For every horizontal or vertical source edge, the converter creates an exact

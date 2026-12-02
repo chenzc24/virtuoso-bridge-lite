@@ -37,6 +37,15 @@ from virtuoso_bridge.virtuoso.schematic.exact_geometry import (
     solve_exact_geometry,
 )
 from virtuoso_bridge.virtuoso.schematic.diagnostics import check_and_save_schematic
+from virtuoso_bridge.virtuoso.schematic.instance_properties import (
+    PLANNED_PROPERTIES,
+    PROPERTY_ROWS,
+    bind_source_instance_properties,
+    instance_property_commands,
+    match_cdf_storage,
+    validate_source_instance_properties,
+    verify_instance_properties,
+)
 from virtuoso_bridge.virtuoso.schematic.manifest_connectivity import (
     NATIVE_MANIFEST_SCHEMA,
     carries_net,
@@ -437,6 +446,7 @@ def load_process_map(value: JsonSource) -> dict[str, Any]:
         if not isinstance(process, dict) or not process.get("outputLibrary"):
             raise ValueError(f"process {name!r} needs outputLibrary")
         _nonempty_string(process["outputLibrary"], field=f"process {name!r}.outputLibrary")
+        validate_source_instance_properties(process.get(PROPERTY_ROWS, {}))
         devices = _process_devices(process_map, str(name))
         if not devices:
             raise ValueError(f"process {name!r} has no devices")
@@ -571,11 +581,16 @@ def plan_manifest_circuit(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Prepare and solve one manifest circuit without contacting Virtuoso."""
 
+    native_source = source
     native = source.get("nativeConnectivity") is True
     if native:
         source = project_native_circuit(source)
         _validate_manifest_circuit(source)
     prepared = prepare_schematic_for_process(source, process_map, process)
+    process_config = process_map["processes"][process]
+    if process_config.get(PROPERTY_ROWS) and not native:
+        raise ValueError(f"{PROPERTY_ROWS} requires a native schematic manifest")
+    bind_source_instance_properties(native_source, prepared, process_config)
     if native:
         for item in prepared["instances"]:
             width = len(prepared["nativeArrayMembers"].get(item["reference"], ())) or 1
@@ -583,6 +598,9 @@ def plan_manifest_circuit(
                 count = len(net_members(node["netName"]))
                 member_names(node["pinName"], count // width, f'{item["reference"]} target pin')
     devices = _process_devices(process_map, process)
+    for item in prepared["instances"]:
+        if item.get(PLANNED_PROPERTIES):
+            _mapped_parameters(item, devices[_device_key(item)])
     geometry = ExactGeometryConfig(
         source_scale=float(process_map.get("sourceScaleInGridUnits", 1.0)),
         origin=tuple(process_map.get("originInGridUnits", (0.0, 0.0))),
@@ -685,7 +703,9 @@ def _q(value: str) -> str:
     return f'"{escape_skill_string(value)}"'
 
 
-def _find_net_expr(net_name: str) -> str:
+def _find_net_expr(net_name: str, *, native: bool = False) -> str:
+    if native:
+        return f'vbNativeNets[{_q(net_name)}]'
     return f'car(setof(x cv~>nets x~>name == {_q(net_name)}))'
 
 
@@ -739,15 +759,15 @@ def _create_pin(
     )
 
 
-def _bind_instance_term(instance: str, term: str, net: str) -> str:
+def _bind_instance_term(instance: str, term: str, net: str, *, native: bool = False) -> str:
     return (
         "let((rbInst rbTerm rbNet rbExisting) "
         f'rbInst = car(setof(x cv~>instances x~>name == {_q(instance)})) '
         'unless(rbInst error("instance not found")) '
         f'rbTerm = car(setof(x rbInst~>master~>terminals x~>name == {_q(term)})) '
         'unless(rbTerm error("terminal not found")) '
-        f"rbNet = {_find_net_expr(net)} "
-        'unless(rbNet error("net not found")) '
+        f"rbNet = {_find_net_expr(net, native=native)} "
+        f'unless(rbNet error({_q(f"Net {net} not found at {instance}.{term}")})) '
         "rbExisting = car(setof(x rbInst~>instTerms x~>term == rbTerm)) "
         "unless(rbExisting dbCreateInstTerm(rbNet rbInst rbTerm)))"
     )
@@ -772,6 +792,7 @@ def _label_instance_term_at_center(instance: str, term: str, net: str) -> str:
 
 def _wire_on_net(
     start: PointLike, end: PointLike, net_name: str, *, label: bool, bus: bool = False,
+    native: bool = False,
 ) -> str:
     width = "0.0625" if bus else "0"
     label_command = ""
@@ -785,7 +806,7 @@ def _wire_on_net(
         )
     return (
         "let((rbNet rbWires rbWire) "
-        f"rbNet = {_find_net_expr(net_name)} "
+        f"rbNet = {_find_net_expr(net_name, native=native)} "
         'unless(rbNet error("wire net not found")) '
         f'rbWires = schCreateWire(cv "route" "full" {skill_point_list([start, end])} 0 0 {width} nil nil) '
         "foreach(rbFig rbWires dbAddFigToNet(rbFig rbNet)) "
@@ -806,11 +827,12 @@ def _mapped_parameters(
 ) -> dict[str, str]:
     source_params = dict(item.get("sourceParameters") or {})
     source_params.update(device.get("parameterOverrides", {}))
-    return {
+    mapped = {
         str(target): _parameter_value(str(source_name), source_params[source_name])
         for source_name, target in device.get("parameterMap", {}).items()
         if source_name in source_params and source_params[source_name] not in (None, "")
     }
+    return match_cdf_storage(item, mapped, _parameter_values_match)
 
 
 def _set_instance_properties(
@@ -879,6 +901,7 @@ def _set_instance_properties(
                 'unless(rbUpdateAttempt error("CDF parameter update failed"))',
             )
         )
+    body.extend(instance_property_commands(item, _q))
     for name, value in metadata.items():
         body.append(f'dbReplaceProp(rbInst {_q(name)} "string" {_q(value)})')
     body.append("rbInst)")
@@ -1542,11 +1565,17 @@ def import_manifest_circuit(
     display_ids = {row["id"] for row in display_rails}
     staging_cell = f"__vb_stage_{uuid.uuid4().hex[:16]}"
 
+    native = prepared.get("nativeConnectivity") is True
     commands: list[str] = []
-    commands.extend(
-        f'unless({_create_net(str(name))} error("net creation failed: {escape_skill_string(str(name))}"))'
-        for name in prepared["nets"]
-    )
+    if native:
+        # OA normalizes repeated bundle members to replication syntax. Preserve the
+        # returned object for every declared spelling used elsewhere in the manifest.
+        commands.append("vbNativeNets=makeTable('vbNativeNets)")
+    for name in prepared["nets"]:
+        creation = _create_net(str(name))
+        if native:
+            creation = f"({_find_net_expr(str(name), native=True)} = {creation})"
+        commands.append(f'unless({creation} error("net creation failed: {escape_skill_string(str(name))}"))')
     for item in prepared["instances"]:
         reference = str(item["reference"])
         xy = _point_to_uu(layout["placements"][reference], grid)
@@ -1562,6 +1591,7 @@ def import_manifest_circuit(
                     reference,
                     str(node["pinName"]),
                     str(node["netName"]),
+                    native=native,
                 )
             )
 
@@ -1586,7 +1616,6 @@ def import_manifest_circuit(
         "annotationStubs",
     ):
         wires.extend(_wire_segments(layout[key], grid, orthogonal=True))
-    native = prepared.get("nativeConnectivity") is True
     directions = {port["name"]: port["direction"] for port in prepared["ports"]} if native else {}
     if native:
         _add_native_named_connections(
@@ -1600,7 +1629,7 @@ def import_manifest_circuit(
             )
     wire_labels = _wire_island_labels(wires, layout["ports"], grid, label_single_islands=native)
     commands.extend(
-        _wire_on_net(start, end, net, label=index in wire_labels, bus=native and "," in net)
+        _wire_on_net(start, end, net, label=index in wire_labels, bus=native and "," in net, native=native)
         for index, (net, start, end) in enumerate(wires)
     )
     for port in layout["ports"]:
@@ -1631,7 +1660,7 @@ def import_manifest_circuit(
     commands.append('unless(dbSave(cv) error("staged schematic save failed"))')
     operation_count = len(commands) + 2
     build_skill = (
-        "let((cv vbBuildResult) "
+        "let((cv vbBuildResult vbNativeNets) "
         f"{open_cell_view(library, staging_cell, view='schematic', mode='w')} "
         'unless(cv error("staged schematic open failed")) '
         "vbBuildResult = unwindProtect(progn("
@@ -1949,6 +1978,10 @@ def verify_manifest_circuit(
     from virtuoso_bridge.virtuoso.schematic.reader import read_schematic
 
     devices = _process_devices(process_map, str(result["process"]))
+    property_evidence = (
+        {"include_param_evidence": True, "include_stored_property_types": True}
+        if any(row.get(PLANNED_PROPERTIES) for row in prepared_source["instances"]) else {}
+    )
     data = read_schematic(
         client,
         str(result["library"]),
@@ -1956,6 +1989,7 @@ def verify_manifest_circuit(
         include_positions=True,
         param_filters=None,
         timeout=timeout,
+        **property_evidence,
     )
     by_name = {item["name"]: item for item in data["instances"]}
     errors: list[str] = []
@@ -2041,6 +2075,7 @@ def verify_manifest_circuit(
                 parameter_errors.append(
                     f"{reference}.{name}={actual_value!r} != {expected_value!r}"
                 )
+        parameter_errors.extend(verify_instance_properties(expected, actual))
         for node in expected["nodes"]:
             term = str(node["pinName"])
             record(f"{reference}.{term}", str(node["netName"]), actual["terms"].get(term))
