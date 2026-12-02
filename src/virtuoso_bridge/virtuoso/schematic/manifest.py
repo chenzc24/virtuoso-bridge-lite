@@ -37,6 +37,15 @@ from virtuoso_bridge.virtuoso.schematic.exact_geometry import (
     solve_exact_geometry,
 )
 from virtuoso_bridge.virtuoso.schematic.diagnostics import check_and_save_schematic
+from virtuoso_bridge.virtuoso.schematic.instance_properties import (
+    PLANNED_PROPERTIES,
+    PROPERTY_ROWS,
+    bind_source_instance_properties,
+    instance_property_commands,
+    match_cdf_storage,
+    validate_source_instance_properties,
+    verify_instance_properties,
+)
 from virtuoso_bridge.virtuoso.schematic.manifest_connectivity import (
     NATIVE_MANIFEST_SCHEMA,
     carries_net,
@@ -437,6 +446,7 @@ def load_process_map(value: JsonSource) -> dict[str, Any]:
         if not isinstance(process, dict) or not process.get("outputLibrary"):
             raise ValueError(f"process {name!r} needs outputLibrary")
         _nonempty_string(process["outputLibrary"], field=f"process {name!r}.outputLibrary")
+        validate_source_instance_properties(process.get(PROPERTY_ROWS, {}))
         devices = _process_devices(process_map, str(name))
         if not devices:
             raise ValueError(f"process {name!r} has no devices")
@@ -571,11 +581,16 @@ def plan_manifest_circuit(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Prepare and solve one manifest circuit without contacting Virtuoso."""
 
+    native_source = source
     native = source.get("nativeConnectivity") is True
     if native:
         source = project_native_circuit(source)
         _validate_manifest_circuit(source)
     prepared = prepare_schematic_for_process(source, process_map, process)
+    process_config = process_map["processes"][process]
+    if process_config.get(PROPERTY_ROWS) and not native:
+        raise ValueError(f"{PROPERTY_ROWS} requires a native schematic manifest")
+    bind_source_instance_properties(native_source, prepared, process_config)
     if native:
         for item in prepared["instances"]:
             width = len(prepared["nativeArrayMembers"].get(item["reference"], ())) or 1
@@ -583,6 +598,9 @@ def plan_manifest_circuit(
                 count = len(net_members(node["netName"]))
                 member_names(node["pinName"], count // width, f'{item["reference"]} target pin')
     devices = _process_devices(process_map, process)
+    for item in prepared["instances"]:
+        if item.get(PLANNED_PROPERTIES):
+            _mapped_parameters(item, devices[_device_key(item)])
     geometry = ExactGeometryConfig(
         source_scale=float(process_map.get("sourceScaleInGridUnits", 1.0)),
         origin=tuple(process_map.get("originInGridUnits", (0.0, 0.0))),
@@ -806,11 +824,12 @@ def _mapped_parameters(
 ) -> dict[str, str]:
     source_params = dict(item.get("sourceParameters") or {})
     source_params.update(device.get("parameterOverrides", {}))
-    return {
+    mapped = {
         str(target): _parameter_value(str(source_name), source_params[source_name])
         for source_name, target in device.get("parameterMap", {}).items()
         if source_name in source_params and source_params[source_name] not in (None, "")
     }
+    return match_cdf_storage(item, mapped, _parameter_values_match)
 
 
 def _set_instance_properties(
@@ -879,6 +898,7 @@ def _set_instance_properties(
                 'unless(rbUpdateAttempt error("CDF parameter update failed"))',
             )
         )
+    body.extend(instance_property_commands(item, _q))
     for name, value in metadata.items():
         body.append(f'dbReplaceProp(rbInst {_q(name)} "string" {_q(value)})')
     body.append("rbInst)")
@@ -1949,6 +1969,7 @@ def verify_manifest_circuit(
     from virtuoso_bridge.virtuoso.schematic.reader import read_schematic
 
     devices = _process_devices(process_map, str(result["process"]))
+    property_evidence = any(row.get(PLANNED_PROPERTIES) for row in prepared_source["instances"])
     data = read_schematic(
         client,
         str(result["library"]),
@@ -1956,6 +1977,7 @@ def verify_manifest_circuit(
         include_positions=True,
         param_filters=None,
         timeout=timeout,
+        **({"include_param_evidence": True} if property_evidence else {}),
     )
     by_name = {item["name"]: item for item in data["instances"]}
     errors: list[str] = []
@@ -2041,6 +2063,7 @@ def verify_manifest_circuit(
                 parameter_errors.append(
                     f"{reference}.{name}={actual_value!r} != {expected_value!r}"
                 )
+        parameter_errors.extend(verify_instance_properties(expected, actual))
         for node in expected["nodes"]:
             term = str(node["pinName"])
             record(f"{reference}.{term}", str(node["netName"]), actual["terms"].get(term))
