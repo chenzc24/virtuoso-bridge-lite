@@ -119,7 +119,8 @@ def _native_arrays(
             follower = instances[key]
             if follower.get("sourcePosition") is not None or follower.get("sourceTransform") is not None:
                 raise ValueError(f"{field} member {key!r} has a separate placement")
-            if any(follower.get(name) != leader.get(name) for name in uniform):
+            if (any(follower.get(name) != leader.get(name) for name in uniform)
+                    or follower.get("persistMappedParameters", False) != leader.get("persistMappedParameters", False)):
                 raise ValueError(f"{field} member {key!r} has a different master or parameters")
             follower_nodes = {_node_key(row): row for row in follower["nodes"]}
             if follower_nodes.keys() != leader_nodes.keys():

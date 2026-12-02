@@ -119,6 +119,12 @@ No generic MOS dimensions are supplied. Parameters absent from both
 default. CDF callbacks run under cleanup protection; callback failures abort
 staging, and readback rejects values rewritten by the PDK.
 
+A native instance can set `persistMappedParameters: true` when its mapped
+values are explicit instance inputs. The Bridge runs the regular CDF callbacks,
+keeps the resulting type for each mapped property and verifies that OA stored
+it. This includes an explicit value equal to the target master default. A field
+absent from the mapped inputs is left to the master and its callbacks.
+
 Never guess a PDK cell name, terminal, offset, or CDF parameter.  Inspect the
 live symbol/CDF and keep the resulting map private when the PDK license forbids
 redistribution.
